@@ -7,7 +7,7 @@ COPY src ./src
 COPY public ./public
 RUN npm run build
 
-FROM python:3.12-slim-bookworm AS runtime
+FROM python:3.15-slim-bookworm AS runtime
 WORKDIR /app
 # Use a PostgreSQL 19 client so pg_dump/pg_restore can safely handle the
 # PostgreSQL 19 local/production database without an older-client mismatch.
