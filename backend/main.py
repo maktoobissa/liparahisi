@@ -45,6 +45,7 @@ from backend.email_delivery import (
     deliver_email,
     email_is_configured,
     email_provider,
+    smtp_is_configured,
 )
 
 
@@ -6080,7 +6081,7 @@ def integration_status():
             email_configured = False
     else:
         email_configured = email_is_configured()
-    smtp_configured = configured_email_provider == "smtp" and email_configured
+    smtp_configured = smtp_is_configured()
     return {
         "demo_mode": is_demo_mode(),
         "live_payments_enabled": clickpesa_live_enabled(),

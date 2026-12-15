@@ -13,7 +13,23 @@ class EmailDeliveryError(RuntimeError):
 
 
 def email_provider():
-    return os.getenv("EMAIL_PROVIDER", "smtp").strip().lower() or "smtp"
+    provider = os.getenv("EMAIL_PROVIDER", "smtp").strip().lower() or "smtp"
+    if provider == "resend" and smtp_is_configured():
+        return "smtp"
+    return provider
+
+
+def smtp_is_configured():
+    username = os.getenv("SMTP_USERNAME", "").strip()
+    sender = os.getenv("SMTP_FROM", "").strip() or username
+    return all(
+        (
+            os.getenv("SMTP_HOST", "").strip(),
+            username,
+            os.getenv("SMTP_PASSWORD", "").strip(),
+            sender,
+        )
+    )
 
 
 def email_is_configured():
@@ -24,16 +40,7 @@ def email_is_configured():
             for key in ("RESEND_API_KEY", "EMAIL_FROM")
         )
     if provider == "smtp":
-        username = os.getenv("SMTP_USERNAME", "").strip()
-        sender = os.getenv("SMTP_FROM", "").strip() or username
-        return all(
-            (
-                os.getenv("SMTP_HOST", "").strip(),
-                username,
-                os.getenv("SMTP_PASSWORD", "").strip(),
-                sender,
-            )
-        )
+        return smtp_is_configured()
     return False
 
 

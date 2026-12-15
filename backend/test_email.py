@@ -6,7 +6,11 @@ from fastapi import HTTPException
 import httpx
 
 from backend.main import integration_status, send_smtp_email
-from backend.email_delivery import RESEND_API_URL
+from backend.email_delivery import (
+    RESEND_API_URL,
+    email_is_configured,
+    email_provider,
+)
 
 
 class SmtpEmailTests(unittest.TestCase):
@@ -113,6 +117,10 @@ class SmtpEmailTests(unittest.TestCase):
                 "EMAIL_PROVIDER": "resend",
                 "RESEND_API_KEY": "test-resend-key",
                 "EMAIL_FROM": "LipaRahisi <mail@example.com>",
+                "SMTP_HOST": "",
+                "SMTP_USERNAME": "",
+                "SMTP_PASSWORD": "",
+                "SMTP_FROM": "",
             },
         ):
             with patch("backend.email_delivery.httpx.Client") as client_factory:
@@ -163,6 +171,10 @@ class SmtpEmailTests(unittest.TestCase):
                 "EMAIL_PROVIDER": "resend",
                 "RESEND_API_KEY": "test-resend-key",
                 "EMAIL_FROM": "mail@example.com",
+                "SMTP_HOST": "",
+                "SMTP_USERNAME": "",
+                "SMTP_PASSWORD": "",
+                "SMTP_FROM": "",
             },
         ):
             with patch("backend.email_delivery.httpx.Client") as client_factory:
@@ -177,7 +189,15 @@ class SmtpEmailTests(unittest.TestCase):
     def test_resend_fails_clearly_without_configuration(self):
         with patch.dict(
             os.environ,
-            {"EMAIL_PROVIDER": "resend", "RESEND_API_KEY": "", "EMAIL_FROM": ""},
+            {
+                "EMAIL_PROVIDER": "resend",
+                "RESEND_API_KEY": "",
+                "EMAIL_FROM": "",
+                "SMTP_HOST": "",
+                "SMTP_USERNAME": "",
+                "SMTP_PASSWORD": "",
+                "SMTP_FROM": "",
+            },
         ):
             with self.assertRaises(HTTPException) as raised:
                 send_smtp_email("buyer@example.com", "Subject", "Body")
@@ -191,6 +211,10 @@ class SmtpEmailTests(unittest.TestCase):
                 "EMAIL_PROVIDER": "resend",
                 "RESEND_API_KEY": "test-resend-key",
                 "EMAIL_FROM": "mail@example.com",
+                "SMTP_HOST": "",
+                "SMTP_USERNAME": "",
+                "SMTP_PASSWORD": "",
+                "SMTP_FROM": "",
                 "NOTIFICATION_SERVICE_URL": "",
                 "SELCOM_LIVE_ENABLED": "true",
             },
@@ -201,3 +225,20 @@ class SmtpEmailTests(unittest.TestCase):
         self.assertFalse(status["smtp_configured"])
         self.assertFalse(status["live_payments_enabled"])
         self.assertEqual(status["email_provider"], "resend")
+
+    def test_resend_provider_prefers_configured_gmail_smtp(self):
+        with patch.dict(
+            os.environ,
+            {
+                "EMAIL_PROVIDER": "resend",
+                "RESEND_API_KEY": "test-resend-key",
+                "EMAIL_FROM": "mail@example.com",
+                "SMTP_HOST": "smtp.gmail.com",
+                "SMTP_PORT": "587",
+                "SMTP_USERNAME": "sender@gmail.com",
+                "SMTP_PASSWORD": "test-app-password",
+                "SMTP_FROM": "sender@gmail.com",
+            },
+        ):
+            self.assertEqual(email_provider(), "smtp")
+            self.assertTrue(email_is_configured())
