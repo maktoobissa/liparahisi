@@ -46,7 +46,7 @@ services:
       - key: ABLINER_WEBHOOK_SECRET
         sync: false
       - key: EMAIL_PROVIDER
-        value: resend
+        value: smtp
       - key: RESEND_API_KEY
         sync: false
       - key: EMAIL_FROM
