@@ -7,4 +7,4 @@ cryptography>=43,<47
 python-multipart>=0.0.20,<1.0
 python-dotenv>=1.0,<2.0
 uvicorn[standard]>=0.30,<1.0
-pywebpush>=2.0,<3.0
+pywebpush>=2.5.0,<3.0
