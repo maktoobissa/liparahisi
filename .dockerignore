@@ -6,3 +6,40 @@ dist
 backend/__pycache__
 services/__pycache__
 backend/data.sqlite3
+.env.*
+*.zip
+*.bak
+*.before-*
+*.backup_*
+backend/*.sqlite3
+
+# Local secrets and environment files
+.env
+.env.*
+!.env.example
+
+# Git and local development
+.git
+.abliner-worktree/
+.venv/
+node_modules/
+dist/
+
+# Backups, archives and local database files
+database_backups/
+LipaRahisi-Safety-Backup/
+**/*.zip
+**/*.bak
+**/*.backup_*
+**/*.before-*
+**/*.sqlite3
+**/*.db
+
+# Python cache
+**/__pycache__/
+**/*.py[cod]
+
+# Test and temporary artifacts
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

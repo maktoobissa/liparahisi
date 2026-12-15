@@ -122,14 +122,15 @@ alerts panel, and an email alert is attempted for active administrators.
   as an account language; notification templates use that preference.
 - The admin dashboard includes database/cache health and in-process 5xx
   counters. Server exceptions are also logged to the application logs.
-- When S3 settings are present, the API uploads a database snapshot on startup
-  and then every 24 hours, with server-side AES-256 encryption requested.
-  Configure a private S3-compatible bucket, a scoped access key, lifecycle
-  retention, and (for PostgreSQL) a working `pg_dump`. The worker runs in the
-  API process; for a production deployment that can scale to multiple
-  instances or sleep, schedule `python -m backend.backup` in a dedicated
-  always-on scheduler instead. The backup page shows whether storage is
-  configured and the latest successful upload in the current process.
+- Automated database snapshots run in the separate `backend.backup_worker`
+  process (Compose profile: `backup`), not in the API process. Configure a
+  private S3-compatible bucket, a scoped access key, lifecycle retention, and
+  (for PostgreSQL) a working `pg_dump`. The worker takes an initial snapshot
+  and then repeats every 24 hours; failures are retried after 15 minutes.
+  Object-size verification confirms the uploaded length, not that a backup can
+  be restored. Perform and document periodic restore tests. Encryption-at-rest
+  depends on the object-storage provider and bucket policy; the current client
+  does not explicitly request AES-256 server-side encryption.
 - API regression tests run with `python -m unittest discover`; focused
   frontend API and upload-validation tests run with `npm run test:frontend`.
 
@@ -145,9 +146,11 @@ Abliner is the selected provider for a future automatic seller-payout workflow,
 but automatic transfers are not implemented or enabled. The current ledger is
 manual; do not treat a recorded payout as proof of a provider transfer.
 
-Demo mode remains the default (`DEMO_MODE=true`), and the Render Blueprint
-keeps ClickPesa and Abliner live payments disabled. A successful demo checkout
-transfers no money.
+Demo mode remains the default for local development (`DEMO_MODE=true`). The
+Render Blueprint uses `DEMO_MODE=false` and requests live Abliner payments;
+real payment prompts are possible only when its production secrets and durable
+database are configured. ClickPesa remains disabled. A successful demo
+checkout transfers no money.
 Never ask buyers for their wallet PIN or OTP.
 
 ClickPesa requires merchant KYC and API access. Its public docs state that API
@@ -223,13 +226,15 @@ To prepare Abliner without exposing credentials:
    enough for deposits.
 2. Set `ABLINER_API_KEY` and `ABLINER_WEBHOOK_SECRET` as secrets in Render.
    Never place either value in source control, frontend code, or chat.
-3. Keep `ABLINER_LIVE_ENABLED=false` until the account and callback are ready,
-   seller payouts are understood, and the app has a durable production
-   database with backups. The current Free Render database in this Blueprint
-   is for testing and must not be used for live financial records.
-4. Only after those requirements are met, set `ABLINER_LIVE_ENABLED=true`.
-   Abliner then sends a real mobile-money prompt; the API does not provide a
-   sandbox. `DEMO_MODE` can remain enabled for other payment methods.
+3. Register `https://liparahisi.onrender.com/api/webhooks/abliner` as the
+   HTTPS webhook URL and use the matching signing secret. The Render Blueprint
+   requests `ABLINER_LIVE_ENABLED=true`; keep the production credentials
+   absent until the account, callback, seller-payout process, database backups,
+   and restore procedure are ready.
+4. The Blueprint's live flag plus both Render secrets enables real mobile-money
+   prompts; Abliner has no sandbox. Seller payouts remain manual. Verify
+   `GET /api/config/integrations` reports all three Abliner readiness flags as
+   true before accepting payments, and never test with a real charge.
 
 The current Selcom helper remains unused; setting Selcom credentials does not
 enable live payments.
@@ -252,7 +257,7 @@ Set `ADMIN_SETUP_TOKEN` in `.env` to a long random secret. Start the API:
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
-uvicorn backend.main:app --reload --host 0.0.0.0 --port 8000
+uvicorn backend.app:app --reload --host 0.0.0.0 --port 8000
 ```
 
 In another PowerShell window:
@@ -346,13 +351,15 @@ admin routes) and verify cookies and HTTPS before routing users through it.
 
 ## Render deployment
 
-The Blueprint keeps the web service and the existing Postgres database on the
-Free plan. It does not create a paid Key Value instance or request additional
-database storage. The existing database currently has 1 GB of storage. The web
-service remains in demo-payment mode.
+The Blueprint uses a paid Starter web service, a paid 0.5 CPU / 1 GB Postgres
+plan, and the existing paid backup worker. Syncing the Blueprint can incur
+charges and changing the database plan can cause brief downtime. Back up the
+database and verify that the backup can be restored before syncing. No Key
+Value instance is required.
 
 1. Push the project to GitHub and open the existing Render Blueprint.
-2. Confirm that syncing does not add paid resources before applying it.
+2. Review the plan and billing changes in Render before syncing. Confirm
+   `DATABASE_URL` still points to the existing production database.
 3. In the web service's Environment page, reveal `ADMIN_SETUP_TOKEN` and use
    it once to create the main administrator. Do not share that token.
 4. Sellers register from the app; the administrator approves each seller.
@@ -412,13 +419,12 @@ reset tokens. SMTP remains available for local environments that permit
 outbound SMTP. The Render Blueprint keeps `DEMO_MODE=true` and live payments
 disabled.
 
-The Free Postgres database in this Blueprint is for testing only: it does not
-provide durable backups and expires. Do not use it for production records or
-enable live payments until moving to a database plan with backups and testing
-restores. `DEMO_MODE` remains enabled and ClickPesa live payments remain disabled in the
-Blueprint. The Free Postgres database is not suitable for live financial
-records; move to durable production storage with backups before enabling
-payments. The app does not perform seller payouts.
+Before live payments, verify the Abliner API key and webhook secret are set in
+the Render web service's Environment page (do not put them in source control),
+confirm the registered callback URL above, and restore-test the production
+database backup. The Blueprint sets `DEMO_MODE=false` and
+`ABLINER_LIVE_ENABLED=true`; if those conditions are not met, disable live
+payments in Render until they are. The app does not perform seller payouts.
 
 ## Verify
 

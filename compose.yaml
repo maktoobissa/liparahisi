@@ -4,7 +4,7 @@ services:
     environment:
       POSTGRES_DB: marketplace
       POSTGRES_USER: marketplace
-      POSTGRES_PASSWORD: ${LOCAL_DB_PASSWORD:-local-only-change-me}
+      POSTGRES_PASSWORD: ${LOCAL_DB_PASSWORD:?Set LOCAL_DB_PASSWORD in .env before starting Docker Compose}
     volumes:
       - marketplace_database:/var/lib/postgresql/data
       - ./infra/postgres/init:/docker-entrypoint-initdb.d:ro
@@ -21,8 +21,8 @@ services:
       dockerfile: Dockerfile
     command: ["uvicorn", "services.notifications.main:app", "--host", "0.0.0.0", "--port", "8001"]
     environment:
-      NOTIFICATIONS_DATABASE_URL: postgresql://marketplace:${LOCAL_DB_PASSWORD:-local-only-change-me}@database:5432/notifications
-      NOTIFICATION_SERVICE_TOKEN: ${NOTIFICATION_SERVICE_TOKEN:-local-dev-token-change-me}
+      NOTIFICATIONS_DATABASE_URL: postgresql://marketplace:${LOCAL_DB_PASSWORD:?Set LOCAL_DB_PASSWORD in .env before starting Docker Compose}@database:5432/notifications
+      NOTIFICATION_SERVICE_TOKEN: ${NOTIFICATION_SERVICE_TOKEN:?Set NOTIFICATION_SERVICE_TOKEN in .env}
       EMAIL_PROVIDER: ${EMAIL_PROVIDER:-smtp}
       RESEND_API_KEY: ${RESEND_API_KEY:-}
       EMAIL_FROM: ${EMAIL_FROM:-}
@@ -66,20 +66,20 @@ services:
       dockerfile: Dockerfile
     environment:
       DEMO_MODE: ${DEMO_MODE:-true}
-      DATABASE_URL: postgresql://marketplace:${LOCAL_DB_PASSWORD:-local-only-change-me}@database:5432/marketplace
+      DATABASE_URL: postgresql://marketplace:${LOCAL_DB_PASSWORD:?Set LOCAL_DB_PASSWORD in .env before starting Docker Compose}@database:5432/marketplace
       NOTIFICATION_SERVICE_URL: http://notifications:8001
-      NOTIFICATION_SERVICE_TOKEN: ${NOTIFICATION_SERVICE_TOKEN:-local-dev-token-change-me}
+      NOTIFICATION_SERVICE_TOKEN: ${NOTIFICATION_SERVICE_TOKEN:?Set NOTIFICATION_SERVICE_TOKEN in .env}
       EMAIL_PROVIDER: ${EMAIL_PROVIDER:-smtp}
       RESEND_API_KEY: ${RESEND_API_KEY:-}
       EMAIL_FROM: ${EMAIL_FROM:-}
       ADMIN_SERVICE_URL: http://admin:8002
-      ADMIN_SERVICE_TOKEN: ${ADMIN_SERVICE_TOKEN:-local-admin-api-token-change-me}
+      ADMIN_SERVICE_TOKEN: ${ADMIN_SERVICE_TOKEN:?Set ADMIN_SERVICE_TOKEN in .env}
       CATALOG_SERVICE_URL: http://catalog:8003
-      CATALOG_SERVICE_TOKEN: ${CATALOG_SERVICE_TOKEN:-local-catalog-api-token-change-me}
+      CATALOG_SERVICE_TOKEN: ${CATALOG_SERVICE_TOKEN:?Set CATALOG_SERVICE_TOKEN in .env}
       IDENTITY_SERVICE_URL: http://identity:8004
-      IDENTITY_SERVICE_TOKEN: ${IDENTITY_SERVICE_TOKEN:-local-identity-api-token-change-me}
+      IDENTITY_SERVICE_TOKEN: ${IDENTITY_SERVICE_TOKEN:?Set IDENTITY_SERVICE_TOKEN in .env}
       ORDERS_SERVICE_URL: http://orders:8005
-      ORDERS_SERVICE_TOKEN: ${ORDERS_SERVICE_TOKEN:-local-orders-api-token-change-me}
+      ORDERS_SERVICE_TOKEN: ${ORDERS_SERVICE_TOKEN:?Set ORDERS_SERVICE_TOKEN in .env}
       ADMIN_SETUP_TOKEN: ${ADMIN_SETUP_TOKEN:-}
       MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY:-}
       SELLER_KYC_ENCRYPTION_KEY: ${SELLER_KYC_ENCRYPTION_KEY:-}
@@ -133,8 +133,8 @@ services:
       dockerfile: Dockerfile
     command: ["uvicorn", "services.catalog.main:app", "--host", "0.0.0.0", "--port", "8003"]
     environment:
-      DATABASE_URL: postgresql://marketplace:${LOCAL_DB_PASSWORD:-local-only-change-me}@database:5432/marketplace
-      CATALOG_SERVICE_TOKEN: ${CATALOG_SERVICE_TOKEN:-local-catalog-api-token-change-me}
+      DATABASE_URL: postgresql://marketplace:${LOCAL_DB_PASSWORD:?Set LOCAL_DB_PASSWORD in .env before starting Docker Compose}@database:5432/marketplace
+      CATALOG_SERVICE_TOKEN: ${CATALOG_SERVICE_TOKEN:?Set CATALOG_SERVICE_TOKEN in .env}
     depends_on:
       api:
         condition: service_healthy
@@ -158,8 +158,8 @@ services:
       dockerfile: Dockerfile
     command: ["uvicorn", "services.admin.main:app", "--host", "0.0.0.0", "--port", "8002"]
     environment:
-      DATABASE_URL: postgresql://marketplace:${LOCAL_DB_PASSWORD:-local-only-change-me}@database:5432/marketplace
-      ADMIN_SERVICE_TOKEN: ${ADMIN_SERVICE_TOKEN:-local-admin-api-token-change-me}
+      DATABASE_URL: postgresql://marketplace:${LOCAL_DB_PASSWORD:?Set LOCAL_DB_PASSWORD in .env before starting Docker Compose}@database:5432/marketplace
+      ADMIN_SERVICE_TOKEN: ${ADMIN_SERVICE_TOKEN:?Set ADMIN_SERVICE_TOKEN in .env}
     depends_on:
       api:
         condition: service_healthy
@@ -183,11 +183,11 @@ services:
       dockerfile: Dockerfile
     command: ["uvicorn", "services.identity.main:app", "--host", "0.0.0.0", "--port", "8004"]
     environment:
-      DATABASE_URL: postgresql://marketplace:${LOCAL_DB_PASSWORD:-local-only-change-me}@database:5432/marketplace
-      IDENTITY_SERVICE_TOKEN: ${IDENTITY_SERVICE_TOKEN:-local-identity-api-token-change-me}
+      DATABASE_URL: postgresql://marketplace:${LOCAL_DB_PASSWORD:?Set LOCAL_DB_PASSWORD in .env before starting Docker Compose}@database:5432/marketplace
+      IDENTITY_SERVICE_TOKEN: ${IDENTITY_SERVICE_TOKEN:?Set IDENTITY_SERVICE_TOKEN in .env}
       ADMIN_SETUP_TOKEN: ${ADMIN_SETUP_TOKEN:-}
       NOTIFICATION_SERVICE_URL: http://notifications:8001
-      NOTIFICATION_SERVICE_TOKEN: ${NOTIFICATION_SERVICE_TOKEN:-local-dev-token-change-me}
+      NOTIFICATION_SERVICE_TOKEN: ${NOTIFICATION_SERVICE_TOKEN:?Set NOTIFICATION_SERVICE_TOKEN in .env}
       PUBLIC_APP_URL: ${PUBLIC_APP_URL:-https://liparahisi.onrender.com}
     depends_on:
       database:
@@ -214,8 +214,8 @@ services:
       dockerfile: Dockerfile
     command: ["uvicorn", "services.orders.main:app", "--host", "0.0.0.0", "--port", "8005"]
     environment:
-      DATABASE_URL: postgresql://marketplace:${LOCAL_DB_PASSWORD:-local-only-change-me}@database:5432/marketplace
-      ORDERS_SERVICE_TOKEN: ${ORDERS_SERVICE_TOKEN:-local-orders-api-token-change-me}
+      DATABASE_URL: postgresql://marketplace:${LOCAL_DB_PASSWORD:?Set LOCAL_DB_PASSWORD in .env before starting Docker Compose}@database:5432/marketplace
+      ORDERS_SERVICE_TOKEN: ${ORDERS_SERVICE_TOKEN:?Set ORDERS_SERVICE_TOKEN in .env}
       DEMO_MODE: ${DEMO_MODE:-true}
       PUBLIC_APP_URL: ${PUBLIC_APP_URL:-https://liparahisi.onrender.com}
     depends_on:
@@ -233,6 +233,26 @@ services:
       timeout: 3s
       retries: 10
       start_period: 10s
+    restart: unless-stopped
+  backup-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["python", "-m", "backend.backup_worker"]
+    profiles: ["backup"]
+    environment:
+      DATABASE_URL: postgresql://marketplace:${LOCAL_DB_PASSWORD:?Set LOCAL_DB_PASSWORD in .env before starting Docker Compose}@database:5432/marketplace
+      BACKUP_S3_BUCKET: ${BACKUP_S3_BUCKET:-}
+      BACKUP_S3_PREFIX: ${BACKUP_S3_PREFIX:-liparahisi}
+      BACKUP_S3_ENDPOINT_URL: ${BACKUP_S3_ENDPOINT_URL:-}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+
+    depends_on:
+      api:
+        condition: service_healthy
     restart: unless-stopped
 
 volumes:

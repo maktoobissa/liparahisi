@@ -1,6 +1,4 @@
 import React, { useEffect, useRef, useState } from "react";
-import QRCode from "qrcode";
-import JsBarcode from "jsbarcode";
 import { backgroundThemes, translate, translateKey, useLanguage, useLocalize } from "./i18n.jsx";
 import { formatDate, formatNumber } from "./translations.js";
 import { useFeedbackState, useNotification } from "./notifications.jsx";
@@ -39,6 +37,44 @@ function paymentOptionsFor(config) {
       ? networks.filter((method) => clickpesaNetworkValues.has(method.value))
       : [];
   return [...methods, ablinerNetwork];
+}
+function shareSellerLocation() {
+  setLocationBusy(true);
+  setLocationError("");
+  if (!navigator.geolocation) {
+    setLocationError("GPS haipatikani kwenye kifaa hiki.");
+    setLocationBusy(false);
+    return;
+  }
+  navigator.geolocation.getCurrentPosition(
+    async (position) => {
+      try {
+        await api(`/orders/${encodeURIComponent(sale.order_id)}/location`, {
+          method: "POST",
+          body: JSON.stringify({
+            latitude: position.coords.latitude,
+            longitude: position.coords.longitude,
+            accuracy_m: position.coords.accuracy,
+            sharing_consent: true,
+          }),
+        });
+        setSellerLocation({
+          latitude: position.coords.latitude,
+          longitude: position.coords.longitude,
+          accuracy_m: position.coords.accuracy,
+        });
+      } catch (requestError) {
+        setLocationError(requestError.message);
+      } finally {
+        setLocationBusy(false);
+      }
+    },
+    (positionError) => {
+      setLocationError(positionError.message || "GPS imeshindikana kupata eneo.");
+      setLocationBusy(false);
+    },
+    { enableHighAccuracy: true, maximumAge: 30000, timeout: 15000 },
+  );
 }
 
 function paymentMethodLabel(method) {
@@ -686,26 +722,29 @@ function ProductTile({
 
   useEffect(() => {
     let active = true;
-    QRCode.toDataURL(product.qr_url, {
-      width: 320,
-      margin: 1,
-      errorCorrectionLevel: "M",
-      color: { dark: "#071B52", light: "#FFFFFF" },
-    }).then((image) => {
-      if (active) setQr(image);
+    Promise.all([import("qrcode"), import("jsbarcode")]).then(([qrModule, barcodeModule]) => {
+      if (!active) return;
+      qrModule.default.toDataURL(product.qr_url, {
+        width: 320,
+        margin: 1,
+        errorCorrectionLevel: "M",
+        color: { dark: "#071B52", light: "#FFFFFF" },
+      }).then((image) => {
+        if (active) setQr(image);
+      }).catch(() => {});
+      if (barcodeRef.current) {
+        barcodeModule.default(barcodeRef.current, product.id, {
+          format: "CODE128",
+          lineColor: "#071B52",
+          width: 1.5,
+          height: 48,
+          displayValue: true,
+          font: "DM Sans",
+          fontSize: 10,
+          margin: 4,
+        });
+      }
     }).catch(() => {});
-    if (barcodeRef.current) {
-      JsBarcode(barcodeRef.current, product.id, {
-        format: "CODE128",
-        lineColor: "#071B52",
-        width: 1.5,
-        height: 48,
-        displayValue: true,
-        font: "DM Sans",
-        fontSize: 10,
-        margin: 4,
-      });
-    }
     return () => { active = false; };
   }, [product.id, product.qr_url]);
 
@@ -1057,8 +1096,9 @@ function AccountSecurity() {
       setQr("");
       return () => { active = false; };
     }
-    QRCode.toDataURL(setupUri, { width: 220, margin: 1 })
-      .then((image) => { if (active) setQr(image); })
+    import("qrcode").then(({ default: QRCode }) =>
+      QRCode.toDataURL(setupUri, { width: 220, margin: 1 })
+    ).then((image) => { if (active) setQr(image); })
       .catch((requestError) => {
         if (active) setError(`Imeshindikana kutengeneza QR ya 2FA: ${requestError.message}`);
       });
@@ -1236,7 +1276,10 @@ function BusinessAssistant({ businessId }) {
   const [messages, setMessages] = useState([]);
   const [question, setQuestion] = useState("");
   const [busy, setBusy] = useState(false);
+  const [sellerLocation, setSellerLocation] = useState(null);
+  const [locationBusy, setLocationBusy] = useState(false);
   const [error, setError] = useFeedbackState("error");
+  const [locationError, setLocationError] = useFeedbackState("error");
 
   async function loadConversations() {
     if (!businessId) {
@@ -3530,6 +3573,21 @@ function SaleRow({ sale, isAdmin, onArchive, onUpdateDelivery }) {
             <input className="text-input" aria-label="Namba ya ufuatiliaji" maxLength={100} placeholder="Tracking code" value={trackingCode} onChange={(event) => setTrackingCode(event.target.value)} />
             <input className="text-input" aria-label="Ada ya delivery (TZS)" type="number" min="0" max="999999999" step="1" value={deliveryFee} onChange={(event) => setDeliveryFee(event.target.value)} />
             <small>Ada ya delivery inalipwa moja kwa moja kwa muuzaji; haijajumuishwa kwenye malipo ya bidhaa.</small>
+            {!isAdmin && (
+              <div className="delivery-editor">
+                <button type="button" className="table-action" disabled={locationBusy} onClick={shareSellerLocation}>
+                  {locationBusy ? "..." : "Weka eneo la shop"}
+                </button>
+                {locationError && <small className="form-error">{locationError}</small>}
+                {sellerLocation && (
+                  <iframe
+                    title="Ramani ya eneo la shop"
+                    src={`https://www.openstreetmap.org/export/embed.html?bbox=${sellerLocation.longitude - 0.02}%2C${sellerLocation.latitude - 0.02}%2C${sellerLocation.longitude + 0.02}%2C${sellerLocation.latitude + 0.02}&marker=${sellerLocation.latitude}%2C${sellerLocation.longitude}`}
+                    loading="lazy"
+                  />
+                )}
+              </div>
+            )}
             <button type="button" className="table-action" disabled={busy || deliveryStatus === "UNFULFILLED" || !Number.isInteger(Number(deliveryFee)) || Number(deliveryFee) < 0} onClick={saveDelivery}>{busy ? "..." : "Hifadhi"}</button>
             {error && <small className="form-error">{error}</small>}
           </div>
@@ -3773,20 +3831,25 @@ function PublicTrackingPage({ trackingNumber }) {
   useEffect(() => {
     if (!tracking || !qrRef.current) return;
     const value = `${window.location.origin}/track/${encodeURIComponent(tracking.tracking_number)}`;
-    QRCode.toCanvas(qrRef.current, value, { width: 140, margin: 1 }).catch(() => {});
-    if (barcodeRef.current) {
-      try {
-        JsBarcode(barcodeRef.current, tracking.tracking_number, {
-          format: "CODE128",
-          width: 2,
-          height: 70,
-          displayValue: true,
-          margin: 8,
-        });
-      } catch {
-        // Some browsers can reject an invalid barcode value; tracking text remains visible.
+    let active = true;
+    Promise.all([import("qrcode"), import("jsbarcode")]).then(([qrModule, barcodeModule]) => {
+      if (!active) return;
+      qrModule.default.toCanvas(qrRef.current, value, { width: 140, margin: 1 }).catch(() => {});
+      if (barcodeRef.current) {
+        try {
+          barcodeModule.default(barcodeRef.current, tracking.tracking_number, {
+            format: "CODE128",
+            width: 2,
+            height: 70,
+            displayValue: true,
+            margin: 8,
+          });
+        } catch {
+          // Tracking text remains visible if a browser rejects the barcode value.
+        }
       }
-    }
+    }).catch(() => {});
+    return () => { active = false; };
   }, [tracking]);
 
   return (
@@ -3810,6 +3873,21 @@ function PublicTrackingPage({ trackingNumber }) {
           <div className="success-message">
             Hali: <strong>{tracking.order_status}</strong>
           </div>
+          {tracking.seller_location ? (
+            <div className="tracking-map">
+              <iframe
+                title="Ramani ya eneo la muuzaji"
+                src={`https://www.openstreetmap.org/export/embed.html?bbox=${tracking.seller_location.longitude - 0.02}%2C${tracking.seller_location.latitude - 0.02}%2C${tracking.seller_location.longitude + 0.02}%2C${tracking.seller_location.latitude + 0.02}&marker=${tracking.seller_location.latitude}%2C${tracking.seller_location.longitude}`}
+                loading="lazy"
+              />
+              <p className="field-hint">
+                Eneo la shop/muuzaji
+                {tracking.seller_location.accuracy_m ? `, usahihi takribani m ${Math.round(tracking.seller_location.accuracy_m)}` : ""}
+              </p>
+            </div>
+          ) : (
+            <p className="empty-state">Eneo la shop/muuzaji halijawekwa.</p>
+          )}
           {tracking.live_location ? (
             <div className="tracking-map">
               <iframe
@@ -3882,12 +3960,17 @@ function DeliveryAgentDashboard({ user, onLogout }) {
   }, []);
 
   function stopSharing() {
+    const orderId = activeOrderId;
     if (watchRef.current !== null && navigator.geolocation) {
       navigator.geolocation.clearWatch(watchRef.current);
       watchRef.current = null;
     }
     setSharing(false);
     setActiveOrderId("");
+    if (orderId) {
+      api(`/orders/${encodeURIComponent(orderId)}/location/stop`, { method: "POST" })
+        .catch((requestError) => setError(requestError.message));
+    }
   }
 
   function startSharing(orderId) {
@@ -5525,6 +5608,68 @@ export default function App() {
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!auth && !authState?.user) return undefined;
+    let heartbeatTimer = null;
+    let idleLogoutTimer = null;
+    let heartbeatInFlight = false;
+    let heartbeatPending = false;
+    const sendHeartbeat = async () => {
+      if (document.visibilityState === "hidden") return;
+      if (heartbeatInFlight) {
+        heartbeatPending = true;
+        return;
+      }
+      heartbeatInFlight = true;
+      try {
+        const state = await api("/auth/status");
+        if (!state.user) {
+          setAuth(null);
+          setAuthState((current) => current ? { ...current, user: null } : current);
+        } else {
+          await api("/auth/activity");
+        }
+      } catch {
+        // A temporary network failure must not sign the user out.
+      } finally {
+        heartbeatInFlight = false;
+        if (heartbeatPending) {
+          heartbeatPending = false;
+          scheduleHeartbeat();
+        }
+      }
+    };
+    const expireIdleSession = async () => {
+      try {
+        await api("/auth/logout", { method: "POST" });
+      } catch {
+        // The server-side idle timeout remains authoritative if the network is unavailable.
+      }
+      setAuth(null);
+      setAuthState((current) => current ? { ...current, user: null } : current);
+    };
+    const scheduleHeartbeat = () => {
+      // Throttle the heartbeat instead of debouncing it: continuous pointer movement
+      // must not postpone the server heartbeat indefinitely.
+      if (heartbeatTimer === null) {
+        heartbeatTimer = window.setTimeout(() => {
+          heartbeatTimer = null;
+          void sendHeartbeat();
+        }, 1500);
+      }
+      if (idleLogoutTimer !== null) window.clearTimeout(idleLogoutTimer);
+      idleLogoutTimer = window.setTimeout(expireIdleSession, 5 * 60 * 1000);
+    };
+    scheduleHeartbeat();
+    const events = ["pointerdown", "pointermove", "keydown", "touchstart", "wheel"];
+    events.forEach((eventName) => window.addEventListener(eventName, scheduleHeartbeat, { passive: true }));
+    return () => {
+      if (heartbeatTimer !== null) window.clearTimeout(heartbeatTimer);
+      if (idleLogoutTimer !== null) window.clearTimeout(idleLogoutTimer);
+      events.forEach((eventName) => window.removeEventListener(eventName, scheduleHeartbeat));
+    };
+  }, [auth?.id, authState?.user?.id]);
 
   async function logout() {
     try {

@@ -2,6 +2,7 @@ import asyncio
 import base64
 import collections
 import hashlib
+import importlib
 import hmac
 import json
 import logging
@@ -122,9 +123,19 @@ DATABASE_PATH = Path(os.getenv("DATABASE_PATH", str(PROJECT_ROOT / "backend" / "
 FRONTEND_DIST = PROJECT_ROOT / "dist"
 SESSION_COOKIE = "liparahisi_session"
 SESSION_TTL_SECONDS = 60 * 60 * 24 * 30
-DATABASE_POOL_MIN_SIZE = 1
-DATABASE_POOL_MAX_SIZE = 5
-DATABASE_POOL_TIMEOUT_SECONDS = 10
+SESSION_IDLE_TIMEOUT_SECONDS = 5 * 60
+DATABASE_POOL_MIN_SIZE = max(1, int(os.getenv("DATABASE_POOL_MIN_SIZE", "1")))
+DATABASE_POOL_MAX_SIZE = max(
+    DATABASE_POOL_MIN_SIZE,
+    int(os.getenv("DATABASE_POOL_MAX_SIZE", "5")),
+)
+DATABASE_POOL_TIMEOUT_SECONDS = max(
+    1.0,
+    float(os.getenv("DATABASE_POOL_TIMEOUT_SECONDS", "10")),
+)
+REDIS_MAX_CONNECTIONS = max(1, int(os.getenv("REDIS_MAX_CONNECTIONS", "10")))
+RATE_LIMIT_WINDOW_SECONDS = 60
+RATE_LIMIT_REDIS_PREFIX = "liparahisi:rate-limit:v1:"
 PRODUCT_LIST_CACHE_TTL_SECONDS = 15
 PUBLIC_PRODUCT_CACHE_PREFIX = "liparahisi:public-products:v3:"
 COMMISSION_PERCENT = 5
@@ -237,6 +248,11 @@ def get_database_pool(database_url):
                 max_size=DATABASE_POOL_MAX_SIZE,
                 timeout=DATABASE_POOL_TIMEOUT_SECONDS,
                 kwargs={"row_factory": dict_row},
+                open=True,
+                check=ConnectionPool.check_connection,
+                max_lifetime=1800,
+                max_idle=300,
+                reconnect_timeout=60,
             )
             _database_pool_url = database_url
         return _database_pool
@@ -272,7 +288,7 @@ def get_redis_client():
                 decode_responses=True,
                 socket_connect_timeout=1,
                 socket_timeout=1,
-                max_connections=10,
+                max_connections=REDIS_MAX_CONNECTIONS,
             )
             _redis_client_address = address
         return _redis_client
@@ -752,6 +768,18 @@ def initialize_db():
                 archived_at {timestamp_type},
                 created_at {timestamp_type} NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            CREATE TABLE IF NOT EXISTS provider_webhook_events (
+                provider TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                event_type TEXT NOT NULL DEFAULT '',
+                payload_sha256 TEXT NOT NULL,
+                payment_id TEXT NOT NULL DEFAULT '',
+                received_at REAL NOT NULL,
+                processed_at REAL NOT NULL,
+                PRIMARY KEY (provider, event_id)
+            );
+            CREATE INDEX IF NOT EXISTS provider_webhook_events_by_received
+                ON provider_webhook_events(provider, received_at DESC);
             CREATE TABLE IF NOT EXISTS order_items (
                 order_id TEXT NOT NULL REFERENCES orders(order_id) ON DELETE CASCADE,
                 product_id TEXT NOT NULL REFERENCES products(id),
@@ -962,6 +990,35 @@ def initialize_db():
                 UNIQUE (coupon_id, buyer_key)
             );
             """
+        )
+
+        ensure_column(
+            connection,
+            "provider_webhook_events",
+            "status",
+            "TEXT NOT NULL DEFAULT 'PROCESSED'",
+        )
+        ensure_column(
+            connection,
+            "provider_webhook_events",
+            "processing_started_at",
+            "DOUBLE PRECISION",
+        )
+        ensure_column(
+            connection,
+            "provider_webhook_events",
+            "last_error",
+            "TEXT NOT NULL DEFAULT ''",
+        )
+        ensure_column(
+            connection,
+            "provider_webhook_events",
+            "claim_token",
+            "TEXT NOT NULL DEFAULT ''",
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS provider_webhook_events_status_idx "
+            "ON provider_webhook_events(provider, status, processing_started_at)"
         )
 
         product_columns = {
@@ -1271,29 +1328,71 @@ def initialize_db():
         )
 
 
+def validate_schema_migration_versions(migration_files):
+    """Reject duplicate migration IDs before opening a database transaction."""
+    seen = {}
+    for migration_path in migration_files:
+        version = migration_path.name.split("_", 1)[0]
+        if version in seen:
+            raise RuntimeError(
+                f"Duplicate database migration version {version}: "
+                f"{seen[version]} and {migration_path.name}"
+            )
+        seen[version] = migration_path.name
+
+
+def run_schema_migrations():
+    """Apply ordered, transactional SQL migrations after the legacy bootstrap schema."""
+    migration_dir = Path(__file__).resolve().parent / "migrations"
+    migration_files = sorted(migration_dir.glob("[0-9][0-9][0-9][0-9]_*.sql"))
+    validate_schema_migration_versions(migration_files)
+    with db_connection() as connection:
+        if connection.postgres:
+            connection.execute("SELECT pg_advisory_xact_lock(73120420261125)")
+            applied_at_type = "TIMESTAMPTZ"
+        else:
+            applied_at_type = "TEXT"
+        connection.execute(
+            f"""CREATE TABLE IF NOT EXISTS schema_migrations (
+                version TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at {applied_at_type} NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )"""
+        )
+        applied = {
+            row["version"]
+            for row in connection.execute("SELECT version FROM schema_migrations").fetchall()
+        }
+        for migration_path in migration_files:
+            version = migration_path.name.split("_", 1)[0]
+            if version in applied:
+                continue
+            statement = migration_path.read_text(encoding="utf-8").strip()
+            if not statement:
+                raise RuntimeError(f"Empty database migration: {migration_path.name}")
+            connection.execute(statement)
+            connection.execute(
+                "INSERT INTO schema_migrations (version, name) VALUES (?, ?)",
+                (version, migration_path.stem),
+            )
+            logger.info("Applied database migration %s", migration_path.name)
+
+
 @asynccontextmanager
 async def lifespan(_app):
-    backup_task = None
     reminder_worker = None
     try:
         database_url = os.getenv("DATABASE_URL", "").strip()
         if database_url:
             if database_url.startswith("postgres://"):
                 database_url = "postgresql://" + database_url[len("postgres://"):]
-            get_database_pool(database_url)
+            pool = get_database_pool(database_url)
+            pool.wait(timeout=DATABASE_POOL_TIMEOUT_SECONDS)
         initialize_db()
-        from backend.backup import run_backup_scheduler
-
-        backup_task = asyncio.create_task(run_backup_scheduler())
+        run_schema_migrations()
         reminder_worker = asyncio.create_task(abandoned_checkout_reminder_worker())
         yield
     finally:
-        if backup_task is not None:
-            backup_task.cancel()
-            try:
-                await backup_task
-            except asyncio.CancelledError:
-                pass
         if reminder_worker is not None:
             reminder_worker.cancel()
             try:
@@ -1322,12 +1421,37 @@ def rate_limit_policy(path):
     return "api", 240
 
 
+def _rate_limit_response(count, limit, window):
+    if count <= limit:
+        return None
+    retry_after = max(1, int((window + 1) * RATE_LIMIT_WINDOW_SECONDS - time.time()))
+    return JSONResponse(
+        status_code=429,
+        content={"detail": "Umefanya maombi mengi. Jaribu tena baada ya muda mfupi."},
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
 def check_rate_limit(request):
     global _rate_limit_cleanup_at
     client_ip = request.client.host if request.client else "unknown"
     bucket, limit = rate_limit_policy(request.url.path)
-    window = int(time.time() // 60)
+    window = int(time.time() // RATE_LIMIT_WINDOW_SECONDS)
     key = hashlib.sha256(f"{client_ip}:{bucket}".encode("utf-8")).hexdigest()
+
+    # Redis provides a shared, atomic counter across API instances. Keep the
+    # database implementation as a fallback for local deployments without Redis.
+    redis_client = get_redis_client()
+    if redis_client is not None and callable(getattr(redis_client, "incr", None)):
+        redis_key = f"{RATE_LIMIT_REDIS_PREFIX}{window}:{key}"
+        try:
+            count = redis_client.incr(redis_key)
+            if count == 1:
+                redis_client.expire(redis_key, RATE_LIMIT_WINDOW_SECONDS * 2)
+        except RedisError as error:
+            logger.warning("Redis rate-limit counter failed (%s); using database fallback", type(error).__name__)
+        else:
+            return _rate_limit_response(count, limit, window)
 
     with db_connection() as connection:
         connection.execute(
@@ -1357,14 +1481,7 @@ def check_rate_limit(request):
                     )
                     _rate_limit_cleanup_at = now
 
-    if count > limit:
-        retry_after = max(1, int((window + 1) * 60 - time.time()))
-        return JSONResponse(
-            status_code=429,
-            content={"detail": "Umefanya maombi mengi. Jaribu tena baada ya muda mfupi."},
-            headers={"Retry-After": str(retry_after)},
-        )
-    return None
+    return _rate_limit_response(count, limit, window)
 
 
 @app.middleware("http")
@@ -2615,26 +2732,28 @@ def get_current_user(request, allow_suspended=False):
         raise HTTPException(status_code=401, detail="Ingia kwenye akaunti yako.")
     token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
     with db_connection() as connection:
+        idle_condition = (
+            "s.last_seen_at > CURRENT_TIMESTAMP - (%s * INTERVAL '1 second')"
+            if connection.postgres
+            else "s.last_seen_at > datetime('now', '-300 seconds')"
+        )
         user = connection.execute(
-            """
+            f"""
             SELECT u.id, u.full_name, u.email, u.role, u.status, u.shop_name,
                    u.store_slug, u.profile_image_url, u.phone, u.preferred_language
             FROM sessions s JOIN users u ON u.id = s.user_id
             WHERE s.token_hash = ? AND s.expires_at > ?
+              AND {idle_condition}
             """,
-            (token_hash, time.time()),
+            (token_hash, time.time(), SESSION_IDLE_TIMEOUT_SECONDS)
+            if connection.postgres else (token_hash, time.time()),
         ).fetchone()
-    if user is None:
-        raise HTTPException(status_code=401, detail="Kikao kimeisha; ingia tena.")
-    if user["status"] != "ACTIVE" and not (
-        allow_suspended and user["status"] == "SUSPENDED"
-    ):
-        raise HTTPException(status_code=403, detail="Akaunti yako haijaidhinishwa.")
-    with db_connection() as connection:
-        connection.execute(
-            "UPDATE sessions SET last_seen_at = CURRENT_TIMESTAMP WHERE token_hash = ?",
-            (token_hash,),
-        )
+        if user is None:
+            raise HTTPException(status_code=401, detail="Kikao kimeisha; ingia tena.")
+        if user["status"] != "ACTIVE" and not (
+            allow_suspended and user["status"] == "SUSPENDED"
+        ):
+            raise HTTPException(status_code=403, detail="Akaunti yako haijaidhinishwa.")
     return dict(user)
 
 
@@ -4768,7 +4887,12 @@ def send_payment_notification(order_ids, failed=False, demo=False):
     return buyer_email_sent
 
 
-def complete_order_group(order_ids, provider_verified=False, background_tasks=None):
+def complete_order_group(
+    order_ids,
+    provider_verified=False,
+    background_tasks=None,
+    provider_payment_id="",
+):
     expire_pending_orders()
     newly_completed_ids = []
     with db_connection() as connection:
@@ -4791,9 +4915,39 @@ def complete_order_group(order_ids, provider_verified=False, background_tasks=No
                     )
             orders.append(order)
 
+        # A verified provider callback may only complete a pending order.
+        # Completed orders remain idempotent; failed, expired, and cancelled
+        # orders must go through reconciliation instead of being resurrected.
+        for order in orders:
+            status = order["payment_status"]
+            if status == "COMPLETED":
+                continue
+            if status != "PENDING":
+                if status == "EXPIRED" and not provider_verified:
+                    raise HTTPException(
+                        status_code=410,
+                        detail="Oda hii imekwisha muda; anzisha oda mpya.",
+                    )
+                raise HTTPException(
+                    status_code=409,
+                    detail="Oda hii haiwezi kukamilishwa kutoka kwenye hali yake ya sasa.",
+                )
+
         record_coupon_redemption(connection, orders)
         for order in orders:
             if order["payment_status"] == "COMPLETED":
+                if provider_payment_id:
+                    connection.execute(
+                        """
+                        UPDATE orders
+                        SET provider_payment_id = CASE
+                            WHEN provider_payment_id = '' THEN ?
+                            ELSE provider_payment_id
+                        END
+                        WHERE order_id = ?
+                        """,
+                        (provider_payment_id, order["order_id"]),
+                    )
                 continue
             if order["payment_method"] == "PesaPal Sandbox":
                 if not provider_verified:
@@ -4801,7 +4955,7 @@ def complete_order_group(order_ids, provider_verified=False, background_tasks=No
                         status_code=400,
                         detail="Oda ya PesaPal Sandbox inahitaji uthibitisho wa seva.",
                     )
-                connection.execute(
+                claimed = connection.execute(
                     """
                     UPDATE orders
                     SET payment_status = 'COMPLETED', platform_fee = 0,
@@ -4811,6 +4965,8 @@ def complete_order_group(order_ids, provider_verified=False, background_tasks=No
                     """,
                     (order["order_id"],),
                 )
+                if claimed.rowcount == 0:
+                    continue
                 connection.execute(
                     """
                     INSERT INTO delivery_tracking_events
@@ -4828,10 +4984,21 @@ def complete_order_group(order_ids, provider_verified=False, background_tasks=No
                 UPDATE orders
                 SET payment_status = 'COMPLETED',
                     platform_fee = ?, seller_payout = ?, net_profit = ?,
+                    provider_payment_id = CASE
+                        WHEN ? <> '' THEN ?
+                        ELSE provider_payment_id
+                    END,
                     completed_at = CURRENT_TIMESTAMP
-                WHERE order_id = ? AND payment_status != 'COMPLETED'
+                WHERE order_id = ? AND payment_status = 'PENDING'
                 """,
-                (fee, payout, profit, order["order_id"]),
+                (
+                    fee,
+                    payout,
+                    profit,
+                    provider_payment_id,
+                    provider_payment_id,
+                    order["order_id"],
+                ),
             )
             if claimed.rowcount == 0:
                 continue
@@ -4896,16 +5063,16 @@ def complete_order_group(order_ids, provider_verified=False, background_tasks=No
                         "ORDER_SALE",
                     )
             else:
-                product = connection.execute(
-                    "SELECT stock_quantity FROM products WHERE id = ?",
-                    (order["product_id"],),
-                ).fetchone()
-                if product and product["stock_quantity"] <= 0:
-                    raise HTTPException(status_code=409, detail="Stock ya bidhaa imeisha.")
-                connection.execute(
-                    "UPDATE products SET stock_quantity = stock_quantity - 1 WHERE id = ?",
+                result = connection.execute(
+                    """
+                    UPDATE products
+                    SET stock_quantity = stock_quantity - 1
+                    WHERE id = ? AND stock_quantity >= 1
+                    """,
                     (order["product_id"],),
                 )
+                if result.rowcount == 0:
+                    raise HTTPException(status_code=409, detail="Stock ya bidhaa imeisha.")
                 product = connection.execute(
                     "SELECT seller_id FROM products WHERE id = ?",
                     (order["product_id"],),
@@ -5355,6 +5522,93 @@ async def begin_abliner_payment(order_reference, phone_number, amount, callback_
     return "PENDING"
 
 
+def claim_abliner_webhook_event(event_id, event_type, payload_sha256, payment_id="", lease_seconds=600):
+    """Atomically claim an event and return (state, fencing_token).
+
+    The fencing token prevents a worker whose lease expired from completing
+    or releasing an event after another worker has reclaimed it.
+    """
+    now = time.time()
+    stale_before = now - max(60, int(lease_seconds))
+    claim_token = secrets.token_urlsafe(32)
+    with db_connection() as connection:
+        result = connection.execute(
+            """
+            INSERT INTO provider_webhook_events
+                (provider, event_id, event_type, payload_sha256, payment_id,
+                 received_at, processed_at, status, processing_started_at, last_error, claim_token)
+            VALUES ('ABLINER', ?, ?, ?, ?, ?, 0, 'PROCESSING', ?, '', ?)
+            ON CONFLICT (provider, event_id) DO UPDATE SET
+                event_type = excluded.event_type,
+                payment_id = excluded.payment_id,
+                received_at = excluded.received_at,
+                processed_at = 0,
+                status = 'PROCESSING',
+                processing_started_at = excluded.processing_started_at,
+                last_error = '',
+                claim_token = excluded.claim_token
+            WHERE provider_webhook_events.payload_sha256 = excluded.payload_sha256
+              AND provider_webhook_events.status <> 'PROCESSED'
+              AND (
+                    provider_webhook_events.status <> 'PROCESSING'
+                    OR COALESCE(provider_webhook_events.processing_started_at, 0) <= ?
+              )
+            """,
+            (event_id, event_type, payload_sha256, payment_id, now, now, claim_token, stale_before),
+        )
+        if result.rowcount == 1:
+            return "CLAIMED", claim_token
+        existing = connection.execute(
+            """
+            SELECT payload_sha256, status
+            FROM provider_webhook_events
+            WHERE provider = 'ABLINER' AND event_id = ?
+            """,
+            (event_id,),
+        ).fetchone()
+
+    if existing is None:
+        raise HTTPException(status_code=503, detail="Webhook event haikuweza kuhifadhiwa; jaribu tena.")
+    if existing["payload_sha256"] != payload_sha256:
+        raise HTTPException(
+            status_code=409,
+            detail="Abliner webhook event ID imetumika na payload tofauti.",
+        )
+    if existing["status"] == "PROCESSED":
+        return "DUPLICATE", None
+    return "IN_PROGRESS", None
+
+
+def finish_abliner_webhook_event(event_id, claim_token, status, error=""):
+    if status not in {"PROCESSED", "FAILED"}:
+        raise ValueError("Invalid Abliner webhook event status.")
+    if not isinstance(claim_token, str) or not claim_token:
+        raise ValueError("A valid Abliner webhook claim token is required.")
+    now = time.time()
+    safe_error = (str(error)[:500] if status == "FAILED" else "")
+    with db_connection() as connection:
+        updated = connection.execute(
+            """
+            UPDATE provider_webhook_events
+            SET status = ?,
+                processed_at = CASE WHEN ? = 'PROCESSED' THEN ? ELSE processed_at END,
+                processing_started_at = NULL,
+                last_error = '',
+                claim_token = ''
+            WHERE provider = 'ABLINER' AND event_id = ? AND claim_token = ?
+              AND status = 'PROCESSING'
+            """,
+            (status, status, now, event_id, claim_token),
+        )
+        if not updated.rowcount:
+            raise RuntimeError("Abliner webhook claim expired or was superseded; refusing stale completion.")
+        if status == "FAILED":
+            connection.execute(
+                "UPDATE provider_webhook_events SET last_error = ? WHERE provider = 'ABLINER' AND event_id = ?",
+                (safe_error, event_id),
+            )
+
+
 def complete_abliner_payment(
     order_reference,
     amount,
@@ -5364,23 +5618,25 @@ def complete_abliner_payment(
 ):
     orders = validate_abliner_transaction(order_reference, amount, currency)
     if any(
-        order["payment_status"] not in {"PENDING", "COMPLETED", "EXPIRED"}
+        order["payment_status"] not in {"PENDING", "COMPLETED"}
         for order in orders
     ):
         raise HTTPException(status_code=409, detail="Oda hii haiwezi kukamilishwa tena.")
-    completed = complete_order_group(
+    if payment_id and any(
+        order.get("provider_payment_id")
+        and order["provider_payment_id"] != payment_id
+        for order in orders
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Rejea hii tayari imeunganishwa na transaction nyingine ya Abliner.",
+        )
+    return complete_order_group(
         [order["order_id"] for order in orders],
         provider_verified=True,
         background_tasks=background_tasks,
+        provider_payment_id=payment_id,
     )
-    if payment_id:
-        with db_connection() as connection:
-            for order in orders:
-                connection.execute(
-                    "UPDATE orders SET provider_payment_id = ? WHERE order_id = ?",
-                    (payment_id, order["order_id"]),
-                )
-    return completed
 
 
 async def process_abliner_webhook(
@@ -5410,38 +5666,101 @@ async def process_abliner_webhook(
     event = payload.get("event")
     if event not in {"transaction.completed", "transaction.failed"}:
         return {"received": True, "ignored": True}
+    payload_event_id = payload.get("id")
+    header_event_id = request.headers.get("x-webhook-id", "").strip()
+    if (
+        payload_event_id is not None
+        and header_event_id
+        and payload_event_id != header_event_id
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Abliner webhook event ID haifanani na header.",
+        )
+    event_id = header_event_id or payload_event_id
+    if (
+        not isinstance(event_id, str)
+        or not event_id.strip()
+        or len(event_id) > 255
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Abliner webhook haina event ID halali.",
+        )
+    event_id = event_id.strip()
+    payload_sha256 = hashlib.sha256(raw_body).hexdigest()
     data = payload.get("data")
     if not isinstance(data, dict):
         raise HTTPException(status_code=400, detail="Taarifa za malipo ya Abliner si sahihi.")
     if data.get("type") != "deposit":
         return {"received": True, "ignored": True}
+    payment_id = data.get("id")
+    if not isinstance(payment_id, str) or not payment_id.strip() or len(payment_id) > 255:
+        raise HTTPException(
+            status_code=400,
+            detail="Webhook ya Abliner haina transaction ID halali.",
+        )
+    payment_id = payment_id.strip()
     order_reference = data.get("customer_reference")
     if not isinstance(order_reference, str) or not order_reference:
         raise HTTPException(status_code=400, detail="Webhook ya Abliner haina rejea ya oda.")
-    if event == "transaction.failed":
-        if data.get("status") != "failed":
-            raise HTTPException(status_code=400, detail="Hali ya webhook ya Abliner si sahihi.")
+    expected_status = "failed" if event == "transaction.failed" else "completed"
+    if data.get("status") != expected_status:
+        raise HTTPException(status_code=400, detail="Hali ya webhook ya Abliner si sahihi.")
+
+    # Claim the event before validating payment-specific values. This ensures
+    # a reused event ID with a changed payload is rejected as HTTP 409 by the
+    # idempotency layer, rather than leaking a misleading amount-validation 422.
+    claim_status, claim_token = claim_abliner_webhook_event(
+        event_id,
+        event,
+        payload_sha256,
+        payment_id,
+    )
+    if claim_status == "DUPLICATE":
+        return {"received": True, "duplicate": True}
+    if claim_status == "IN_PROGRESS":
+        raise HTTPException(
+            status_code=503,
+            detail="Webhook hii bado inachakatwa; mtoa huduma ajaribu tena.",
+            headers={"Retry-After": "30"},
+        )
+
+    try:
+        # Validate provider reference, amount, and currency only after the
+        # event ID/payload hash has been checked and this worker owns the claim.
         validate_abliner_transaction(
             order_reference,
             data.get("amount"),
             data.get("currency"),
         )
-        update_abliner_reference_status(
-            order_reference,
-            "FAILED",
-            data.get("id", ""),
-            background_tasks,
-        )
-        return {"received": True}
-    if data.get("status") != "completed":
-        raise HTTPException(status_code=400, detail="Hali ya webhook ya Abliner si sahihi.")
-    complete_abliner_payment(
-        order_reference,
-        data.get("amount"),
-        data.get("currency"),
-        data.get("id", ""),
-        background_tasks,
-    )
+        if event == "transaction.failed":
+            update_abliner_reference_status(
+                order_reference,
+                "FAILED",
+                payment_id,
+                background_tasks,
+            )
+        else:
+            complete_abliner_payment(
+                order_reference,
+                data.get("amount"),
+                data.get("currency"),
+                payment_id,
+                background_tasks,
+            )
+        finish_abliner_webhook_event(event_id, claim_token, "PROCESSED")
+    except Exception as error:
+        try:
+            finish_abliner_webhook_event(
+                event_id,
+                claim_token,
+                "FAILED",
+                f"{type(error).__name__}: {error}",
+            )
+        except Exception:
+            logger.exception("Could not release failed Abliner webhook event claim.")
+        raise
     return {"received": True}
 
 
@@ -5787,7 +6106,12 @@ def create_internal_service_client(service_name: str):
     if os.getenv(service_url_key, "").strip():
         return httpx.AsyncClient(timeout=20.0)
 
-    service_app = IN_PROCESS_SERVICE_APPS.get(service_name)
+    module_name = IN_PROCESS_SERVICE_MODULES.get(service_name)
+    if module_name is None:
+        return httpx.AsyncClient(timeout=20.0)
+
+    service_module = importlib.import_module(module_name)
+    service_app = getattr(service_module, 'app', None)
     if service_app is None:
         return httpx.AsyncClient(timeout=20.0)
     return httpx.AsyncClient(
@@ -6492,6 +6816,21 @@ async def order_archive_gateway(order_id: str, request: Request):
         "X-Orders-Service-Token",
         create_orders_service_client,
     )
+
+
+def record_session_activity(request: Request):
+    """Refresh idle expiry only for an explicit foreground user-activity heartbeat."""
+    get_current_user(request, allow_suspended=True)
+    token = request.cookies.get(SESSION_COOKIE)
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    with db_connection() as connection:
+        updated = connection.execute(
+            "UPDATE sessions SET last_seen_at = CURRENT_TIMESTAMP WHERE token_hash = ? AND expires_at > ?",
+            (token_hash, time.time()),
+        ).rowcount
+    if not updated:
+        raise HTTPException(status_code=401, detail="Kikao kimeisha; ingia tena.")
+    return {"active": True}
 
 
 def auth_status(request: Request):
@@ -9851,7 +10190,6 @@ def update_delivery(order_id: str, payload: DeliveryUpdateInput, request: Reques
         "DELIVERY_STATUS_UPDATED",
         "order",
         order_id,
-        next_status,
         f"status={next_status}; carrier={payload.delivery_carrier.strip()}; fee={payload.delivery_fee}",
         actor=actor,
         request=request,
@@ -9921,6 +10259,15 @@ def public_tracking(tracking_number: str):
             ).fetchone()
             if location_row:
                 latest_location = dict(location_row)
+        seller_location_row = connection.execute(
+            """
+            SELECT latitude, longitude, accuracy_m, created_at
+            FROM delivery_locations
+            WHERE order_id = ? AND party_role = 'SELLER'
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (order["order_id"],),
+        ).fetchone()
         proof = connection.execute(
             """
             SELECT recipient_name, received_at, image_url, latitude, longitude
@@ -9942,6 +10289,7 @@ def public_tracking(tracking_number: str):
         },
         "timeline": [dict(row) for row in events],
         "live_location": latest_location,
+        "seller_location": dict(seller_location_row) if seller_location_row else None,
         "proof_of_delivery": dict(proof) if proof else None,
         "eta": None,
         "completed_at": order["delivered_at"] or order["completed_at"],
@@ -10010,6 +10358,36 @@ def update_delivery_location(order_id: str, payload: DeliveryLocationInput, requ
         )
     record_audit("DELIVERY_LOCATION_UPDATED", "order", order_id, party_role, actor=actor, request=request)
     return {"order_id": order_id, "party_role": party_role, "live": bool(is_live), "updated": True}
+
+
+@app.post("/api/orders/{order_id}/location/stop")
+def stop_delivery_location(order_id: str, request: Request):
+    actor = get_current_user(request)
+    if actor["role"] != "DELIVERY_AGENT":
+        raise HTTPException(status_code=403, detail="GPS live inaweza kusimamishwa na delivery agent pekee.")
+    with db_connection() as connection:
+        order = connection.execute(
+            "SELECT delivery_agent_id FROM orders WHERE order_id = ?",
+            (order_id,),
+        ).fetchone()
+        if order is None:
+            raise HTTPException(status_code=404, detail="Oda haikupatikana.")
+        agent = connection.execute(
+            "SELECT id FROM delivery_agents WHERE user_id = ?",
+            (actor["id"],),
+        ).fetchone()
+        if agent is None or agent["id"] != order["delivery_agent_id"]:
+            raise HTTPException(status_code=403, detail="Huna ruhusa ya kusimamisha GPS ya oda hii.")
+        connection.execute(
+            """
+            UPDATE delivery_locations
+            SET is_live = 0
+            WHERE order_id = ? AND party_role = 'AGENT'
+            """,
+            (order_id,),
+        )
+    record_audit("DELIVERY_LOCATION_STOPPED", "order", order_id, "AGENT", actor=actor, request=request)
+    return {"order_id": order_id, "live": False, "stopped": True}
 
 
 @app.post("/api/orders/{order_id}/proof/request")
@@ -11594,17 +11972,14 @@ if FRONTEND_DIST.is_dir():
         return response
 
 
-from services.admin.main import app as admin_service_app
-from services.catalog.main import app as catalog_service_app
-from services.identity.main import app as identity_service_app
-from services.orders.main import app as orders_service_app
-
-IN_PROCESS_SERVICE_APPS = {
-    "admin": admin_service_app,
-    "catalog": catalog_service_app,
-    "identity": identity_service_app,
-    "orders": orders_service_app,
+IN_PROCESS_SERVICE_MODULES = {
+    "admin": "services.admin.main",
+    "catalog": "services.catalog.main",
+    "identity": "services.identity.main",
+    "orders": "services.orders.main",
 }
+
+IN_PROCESS_SERVICE_APPS = frozenset(IN_PROCESS_SERVICE_MODULES)
 
 for service_name in IN_PROCESS_SERVICE_APPS:
     service_url_key = f"{service_name.upper()}_SERVICE_URL"

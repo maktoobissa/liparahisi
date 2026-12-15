@@ -5,6 +5,7 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 
 from backend.main import (
     auth_status,
+    record_session_activity,
     change_password,
     confirm_password_reset,
     connect_db,
@@ -61,6 +62,12 @@ app.add_api_route(
     "/status",
     auth_status,
     methods=["GET"],
+    dependencies=[Depends(verify_gateway_token)],
+)
+app.add_api_route(
+    "/activity",
+    record_session_activity,
+    methods=["POST"],
     dependencies=[Depends(verify_gateway_token)],
 )
 app.add_api_route(

@@ -7,3 +7,13 @@ backend/data.sqlite3
 dist/
 node_modules/
 .venv/
+*.zip
+*.bak
+*.before-*
+*.backup_*
+backend/*.sqlite3
+
+# Local backups and temporary worktrees - never commit
+database_backups/
+LipaRahisi-Safety-Backup/
+.abliner-worktree/

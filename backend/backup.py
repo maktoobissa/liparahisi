@@ -9,8 +9,13 @@ from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 import boto3
+import psycopg
+from botocore.config import Config
+from dotenv import load_dotenv
 
-from backend import main
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(PROJECT_ROOT / ".env")
+DATABASE_PATH = Path(os.getenv("DATABASE_PATH", str(PROJECT_ROOT / "backend" / "data.sqlite3")))
 
 
 logger = logging.getLogger(__name__)
@@ -84,7 +89,8 @@ def _create_database_snapshot(target):
             raise RuntimeError(error.stderr.strip() or "pg_dump failed.") from error
         return
 
-    source = sqlite3.connect(main.DATABASE_PATH, timeout=30)
+    DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    source = sqlite3.connect(DATABASE_PATH, timeout=30)
     try:
         destination = sqlite3.connect(target)
         try:
@@ -114,24 +120,74 @@ def create_and_upload_backup():
     with tempfile.TemporaryDirectory(prefix="liparahisi-backup-") as directory:
         snapshot = Path(directory) / f"database{extension}"
         _create_database_snapshot(snapshot)
-        s3 = boto3.client("s3", endpoint_url=endpoint, region_name=region)
+        s3 = boto3.client(
+            "s3",
+            endpoint_url=endpoint,
+            region_name=region,
+            config=Config(
+                retries={"mode": "standard", "max_attempts": 5},
+                connect_timeout=10,
+                read_timeout=120,
+            ),
+        )
+        if not snapshot.is_file() or snapshot.stat().st_size <= 0:
+            raise RuntimeError("Database snapshot is missing or empty.")
+
+        expected_size = snapshot.stat().st_size
+
         s3.upload_file(
             str(snapshot),
             bucket,
             key,
-            ExtraArgs={"ServerSideEncryption": "AES256"},
         )
 
-    last_backup_at = now.isoformat()
-    try:
-        with main.db_connection() as connection:
-            connection.execute(
-                "INSERT INTO backup_runs (id, object_key) VALUES (?, ?)",
-                (os.urandom(16).hex(), key),
+        uploaded = s3.head_object(Bucket=bucket, Key=key)
+        actual_size = uploaded.get("ContentLength")
+
+        if actual_size != expected_size:
+            raise RuntimeError(
+                f"Backup size verification failed: "
+                f"expected {expected_size}, received {actual_size}."
             )
-    except Exception:
-        logger.exception("Backup uploaded, but its success record could not be saved.")
-    logger.info("Database backup uploaded to s3://%s/%s", bucket, key)
+
+    try:
+        database_url = os.getenv("DATABASE_URL", "").strip()
+        record_id = os.urandom(16).hex()
+
+        if database_url:
+            if database_url.startswith("postgres://"):
+                database_url = "postgresql://" + database_url[len("postgres://"):]
+            with psycopg.connect(database_url, connect_timeout=10) as connection:
+                connection.execute(
+                    "INSERT INTO backup_runs (id, object_key) VALUES (%s, %s)",
+                    (record_id, key),
+                )
+        else:
+            DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
+            connection = sqlite3.connect(DATABASE_PATH, timeout=10)
+            try:
+                connection.execute("PRAGMA foreign_keys = ON")
+                connection.execute(
+                    "INSERT INTO backup_runs (id, object_key) VALUES (?, ?)",
+                    (record_id, key),
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+            finally:
+                connection.close()
+    except Exception as error:
+        logger.exception(
+            "Backup uploaded and verified, but its success record could not be saved."
+        )
+        raise RuntimeError(
+            "Backup exists in object storage, but database recording failed."
+        ) from error
+
+    last_backup_at = now.isoformat()
+
+    logger.info("Database backup uploaded and verified: s3://%s/%s", bucket, key)
     return {"created_at": last_backup_at, "object_key": key}
 
 
@@ -144,9 +200,7 @@ async def run_backup_scheduler():
         try:
             await asyncio.to_thread(create_and_upload_backup)
         except Exception:
-            logger.exception("Automated database backup failed.")
-        await asyncio.sleep(BACKUP_INTERVAL_SECONDS)
-
-
-if __name__ == "__main__":
-    create_and_upload_backup()
+            logger.exception("Automated database backup failed; retrying in 15 minutes.")
+            await asyncio.sleep(15 * 60)
+        else:
+            await asyncio.sleep(BACKUP_INTERVAL_SECONDS)

@@ -14,7 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 from cryptography.fernet import Fernet
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 from backend import main
@@ -151,6 +151,148 @@ class MarketplaceFlowTests(unittest.TestCase):
         main.DATABASE_PATH = self.original_database_path
         self.temp_dir.cleanup()
 
+    def test_session_expires_after_five_minutes_of_inactivity(self):
+        setup = self.client.post(
+            "/api/auth/setup",
+            json={
+                "setup_token": "test-admin-setup-token-long-enough",
+                "full_name": "Idle Timeout Admin",
+                "email": "idle-timeout@example.com",
+                "password": "admin-password-long",
+            },
+        )
+        self.assertEqual(setup.status_code, 200, setup.text)
+        login = self.client.post(
+            "/api/auth/login",
+            json={"email": "idle-timeout@example.com", "password": "admin-password-long"},
+        )
+        self.assertEqual(login.status_code, 200, login.text)
+        token = self.client.cookies.get(main.SESSION_COOKIE)
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        with main.db_connection() as connection:
+            connection.execute(
+                "UPDATE sessions SET last_seen_at = datetime('now', '-301 seconds') WHERE token_hash = ?",
+                (token_hash,),
+            )
+        response = self.client.get("/api/auth/sessions")
+        self.assertEqual(response.status_code, 401, response.text)
+
+    def test_session_activity_refreshes_idle_timeout(self):
+        setup = self.client.post(
+            "/api/auth/setup",
+            json={
+                "setup_token": "test-admin-setup-token-long-enough",
+                "full_name": "Active Timeout Admin",
+                "email": "active-timeout@example.com",
+                "password": "admin-password-long",
+            },
+        )
+        self.assertEqual(setup.status_code, 200, setup.text)
+        login = self.client.post(
+            "/api/auth/login",
+            json={"email": "active-timeout@example.com", "password": "admin-password-long"},
+        )
+        self.assertEqual(login.status_code, 200, login.text)
+        token = self.client.cookies.get(main.SESSION_COOKIE)
+        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        with main.db_connection() as connection:
+            connection.execute(
+                "UPDATE sessions SET last_seen_at = datetime('now', '-250 seconds') WHERE token_hash = ?",
+                (token_hash,),
+            )
+        status = self.client.get("/api/auth/status")
+        self.assertEqual(status.status_code, 200, status.text)
+        with main.db_connection() as connection:
+            before_heartbeat = connection.execute(
+                "SELECT last_seen_at FROM sessions WHERE token_hash = ?", (token_hash,)
+            ).fetchone()["last_seen_at"]
+        self.assertIn(" ", before_heartbeat)
+        with main.db_connection() as connection:
+            still_idle = connection.execute(
+                "SELECT ? <= datetime('now', '-240 seconds') AS value",
+                (before_heartbeat,),
+            ).fetchone()["value"]
+        self.assertTrue(still_idle)
+        heartbeat = self.client.post("/api/auth/activity")
+        self.assertEqual(heartbeat.status_code, 200, heartbeat.text)
+        with main.db_connection() as connection:
+            last_seen = connection.execute(
+                "SELECT last_seen_at FROM sessions WHERE token_hash = ?", (token_hash,)
+            ).fetchone()["last_seen_at"]
+        self.assertGreater(last_seen, before_heartbeat)
+
+    def test_schema_migrations_are_versioned_and_idempotent(self):
+        main.initialize_db()
+        main.run_schema_migrations()
+        main.run_schema_migrations()
+        with main.db_connection() as connection:
+            versions = connection.execute(
+                "SELECT version FROM schema_migrations ORDER BY version"
+            ).fetchall()
+            index = connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = ?",
+                ("sessions_last_seen_at_idx",),
+            ).fetchone()
+        self.assertIn("0001", [row["version"] for row in versions])
+        self.assertIsNotNone(index)
+
+    def test_abliner_webhook_claims_allow_safe_retry_and_reject_replay_conflicts(self):
+        main.initialize_db()
+        event_id = "evt-claim-state-test"
+        payload_hash = hashlib.sha256(b"claim-state-payload").hexdigest()
+
+        first_state, first_token = main.claim_abliner_webhook_event(
+            event_id, "transaction.completed", payload_hash, "tx-claim-test"
+        )
+        self.assertEqual(first_state, "CLAIMED")
+        second_state, second_token = main.claim_abliner_webhook_event(
+            event_id, "transaction.completed", payload_hash, "tx-claim-test"
+        )
+        self.assertEqual(second_state, "IN_PROGRESS")
+        self.assertIsNone(second_token)
+        main.finish_abliner_webhook_event(event_id, first_token, "FAILED", "temporary test failure")
+        retry_state, retry_token = main.claim_abliner_webhook_event(
+            event_id, "transaction.completed", payload_hash, "tx-claim-test"
+        )
+        self.assertEqual(retry_state, "CLAIMED")
+        main.finish_abliner_webhook_event(event_id, retry_token, "PROCESSED")
+        duplicate_state, duplicate_token = main.claim_abliner_webhook_event(
+            event_id, "transaction.completed", payload_hash, "tx-claim-test"
+        )
+        self.assertEqual(duplicate_state, "DUPLICATE")
+        self.assertIsNone(duplicate_token)
+        with self.assertRaises(main.HTTPException) as conflict:
+            main.claim_abliner_webhook_event(
+                event_id,
+                "transaction.completed",
+                hashlib.sha256(b"different-payload").hexdigest(),
+                "tx-claim-test",
+            )
+        self.assertEqual(conflict.exception.status_code, 409)
+
+    def test_expired_abliner_claim_cannot_be_finished_by_old_worker(self):
+        main.initialize_db()
+        event_id = "evt-stale-owner-test"
+        payload_hash = hashlib.sha256(b"stale-owner-payload").hexdigest()
+        state, old_token = main.claim_abliner_webhook_event(
+            event_id, "transaction.completed", payload_hash, "tx-stale-test"
+        )
+        self.assertEqual(state, "CLAIMED")
+        with main.db_connection() as connection:
+            connection.execute(
+                "UPDATE provider_webhook_events SET processing_started_at = 0 "
+                "WHERE provider = 'ABLINER' AND event_id = ?",
+                (event_id,),
+            )
+        new_state, new_token = main.claim_abliner_webhook_event(
+            event_id, "transaction.completed", payload_hash, "tx-stale-test"
+        )
+        self.assertEqual(new_state, "CLAIMED")
+        self.assertNotEqual(old_token, new_token)
+        with self.assertRaises(RuntimeError):
+            main.finish_abliner_webhook_event(event_id, old_token, "PROCESSED")
+        main.finish_abliner_webhook_event(event_id, new_token, "PROCESSED")
+
     def test_tracking_numbers_are_unique_and_initialization_is_backward_compatible(self):
         main.initialize_db()
         with main.db_connection() as connection:
@@ -168,6 +310,45 @@ class MarketplaceFlowTests(unittest.TestCase):
         self.assertRegex(first, r"^LR-TZ-\d{4}-\d{6}$")
         self.assertRegex(second, r"^LR-TZ-\d{4}-\d{6}$")
         self.assertNotEqual(first, second)
+
+    def test_public_tracking_returns_seller_and_live_delivery_locations(self):
+        main.initialize_db()
+        with main.db_connection() as connection:
+            connection.execute(
+                "INSERT INTO users (id, full_name, email, password_hash, role, status) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                ("MAPSELLER", "Map Seller", "map-seller@example.com", "unused", "SELLER", "ACTIVE"),
+            )
+            connection.execute(
+                "INSERT INTO products (id, name, amount, seller_id) VALUES (?, ?, ?, ?)",
+                ("MAPPRODUCT", "Map product", 1000, "MAPSELLER"),
+            )
+            connection.execute(
+                "INSERT INTO orders (order_id, request_key, product_id, seller_id, amount, "
+                "tracking_code, delivery_status) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("MAPORDER", "MAPREQUEST", "MAPPRODUCT", "MAPSELLER", 1000,
+                 "LR-TZ-2026-123456", "IN_TRANSIT"),
+            )
+            connection.execute(
+                "INSERT INTO delivery_locations "
+                "(id, order_id, party_role, latitude, longitude, accuracy_m, is_live) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("SELLERLOC", "MAPORDER", "SELLER", -6.7924, 39.2083, 15, 0),
+            )
+            connection.execute(
+                "INSERT INTO delivery_locations "
+                "(id, order_id, party_role, latitude, longitude, accuracy_m, is_live) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                ("AGENTLOC", "MAPORDER", "AGENT", -6.8000, 39.2100, 8, 1),
+            )
+
+        response = self.client.get("/api/tracking/LR-TZ-2026-123456")
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        self.assertEqual(payload["seller_location"]["latitude"], -6.7924)
+        self.assertEqual(payload["seller_location"]["longitude"], 39.2083)
+        self.assertEqual(payload["live_location"]["latitude"], -6.8)
+        self.assertEqual(payload["live_location"]["longitude"], 39.21)
 
     def test_admin_dashboard_aggregates_real_metrics_and_restricts_access(self):
         setup = self.client.post(
@@ -351,6 +532,30 @@ class MarketplaceFlowTests(unittest.TestCase):
             self.assertEqual(agent_client.get("/api/deliveries/available").json(), [])
             assigned = agent_client.get("/api/deliveries").json()
             self.assertEqual([item["order_id"] for item in assigned], ["READYDELIVERY01"])
+            with main.db_connection() as connection:
+                agent_user_id = connection.execute(
+                    "SELECT id FROM users WHERE email = ?",
+                    ("delivery-agent@example.com",),
+                ).fetchone()["id"]
+                connection.execute(
+                    """
+                    INSERT INTO delivery_locations
+                        (id, order_id, agent_id, party_role, party_user_id,
+                         latitude, longitude, is_live)
+                    VALUES (?, ?, ?, 'AGENT', ?, ?, ?, 1)
+                    """,
+                    ("stop-gps-location", "READYDELIVERY01", agent_user_id,
+                     agent_user_id, -6.7924, 39.2083),
+                )
+            stopped = agent_client.post("/api/orders/READYDELIVERY01/location/stop")
+            self.assertEqual(stopped.status_code, 200, stopped.text)
+            self.assertFalse(stopped.json()["live"])
+            with main.db_connection() as connection:
+                is_live = connection.execute(
+                    "SELECT is_live FROM delivery_locations WHERE id = ?",
+                    ("stop-gps-location",),
+                ).fetchone()["is_live"]
+            self.assertEqual(is_live, 0)
 
     def test_security_scan_alerts_are_explainable_deduplicated_and_never_suspend(self):
         setup = self.client.post(
@@ -1441,6 +1646,33 @@ class MarketplaceFlowTests(unittest.TestCase):
                     (product_id,),
                 ).fetchone()["stock_quantity"]
 
+            # Provider callbacks must never resurrect terminal orders.
+            for terminal_status in ("EXPIRED", "FAILED", "CANCELLED"):
+                with main.db_connection() as connection:
+                    connection.execute(
+                        "UPDATE orders SET payment_status = ? WHERE order_id = ?",
+                        (terminal_status, order_id),
+                    )
+                with self.assertRaises(main.HTTPException):
+                    main.complete_order_group([order_id], provider_verified=True)
+                with main.db_connection() as connection:
+                    current = connection.execute(
+                        "SELECT payment_status FROM orders WHERE order_id = ?",
+                        (order_id,),
+                    ).fetchone()["payment_status"]
+                    current_stock = connection.execute(
+                        "SELECT stock_quantity FROM products WHERE id = ?",
+                        (product_id,),
+                    ).fetchone()["stock_quantity"]
+                self.assertEqual(current, terminal_status)
+                self.assertEqual(current_stock, stock_before)
+
+            with main.db_connection() as connection:
+                connection.execute(
+                    "UPDATE orders SET payment_status = 'PENDING' WHERE order_id = ?",
+                    (order_id,),
+                )
+
             payload = {
                 "id": "evt_abliner_1",
                 "event": "transaction.completed",
@@ -1462,6 +1694,7 @@ class MarketplaceFlowTests(unittest.TestCase):
             ).hexdigest()
             headers = {
                 "content-type": "application/json",
+                "x-webhook-id": payload["id"],
                 "x-webhook-timestamp": timestamp,
                 "x-webhook-signature": signature,
             }
@@ -1485,7 +1718,36 @@ class MarketplaceFlowTests(unittest.TestCase):
                     headers=headers,
                 )
                 self.assertEqual(repeated_callback.status_code, 200, repeated_callback.text)
+                self.assertTrue(repeated_callback.json().get("duplicate"))
                 self.assertEqual(payment_notification.call_count, 1)
+
+            mismatched_event_id = buyer_client.post(
+                "/api/webhooks/abliner",
+                content=raw_body,
+                headers={**headers, "x-webhook-id": "evt-different"},
+            )
+            self.assertEqual(mismatched_event_id.status_code, 400)
+
+            changed_replay_payload = json.loads(raw_body)
+            changed_replay_payload["data"]["amount"] = 5100
+            changed_replay_body = json.dumps(
+                changed_replay_payload,
+                separators=(",", ":"),
+            ).encode("utf-8")
+            changed_replay_signature = hmac.new(
+                b"test-webhook-secret",
+                timestamp.encode("ascii") + b"." + changed_replay_body,
+                hashlib.sha256,
+            ).hexdigest()
+            changed_replay = buyer_client.post(
+                "/api/webhooks/abliner",
+                content=changed_replay_body,
+                headers={
+                    **headers,
+                    "x-webhook-signature": changed_replay_signature,
+                },
+            )
+            self.assertEqual(changed_replay.status_code, 409)
 
             completed = buyer_client.get(f"/api/orders/{order_id}").json()
             self.assertEqual(completed["payment_status"], "COMPLETED")
@@ -1494,12 +1756,27 @@ class MarketplaceFlowTests(unittest.TestCase):
                     "SELECT stock_quantity FROM products WHERE id = ?",
                     (product_id,),
                 ).fetchone()["stock_quantity"]
+                provider_payment_id = connection.execute(
+                    "SELECT provider_payment_id FROM orders WHERE order_id = ?",
+                    (order_id,),
+                ).fetchone()["provider_payment_id"]
+                webhook_event = connection.execute(
+                    """
+                    SELECT COUNT(*) AS total, MAX(status) AS status
+                    FROM provider_webhook_events
+                    WHERE provider = 'ABLINER' AND event_id = ?
+                    """,
+                    (payload["id"],),
+                ).fetchone()
+                webhook_event_count = webhook_event["total"]
+                webhook_event_status = webhook_event["status"]
             self.assertEqual(stock_after, stock_before - 1)
+            self.assertEqual(provider_payment_id, "abliner-tx-1")
+            self.assertEqual(webhook_event_count, 1)
+            self.assertEqual(webhook_event_status, "PROCESSED")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
+class MarketplaceFlowTests(MarketplaceFlowTests):
     def test_frontend_public_files_are_served(self):
         for path in ("manifest.webmanifest", "sw.js"):
             expected = (main.FRONTEND_DIST / path).read_bytes()
@@ -1546,6 +1823,96 @@ if __name__ == "__main__":
 
         raw_connection.rollback.assert_called_once_with()
         pool.putconn.assert_called_once_with(raw_connection)
+
+    def test_schema_migration_versions_must_be_unique(self):
+        migration_files = [
+            Path("0001_first.sql"),
+            Path("0001_second.sql"),
+        ]
+        with self.assertRaisesRegex(RuntimeError, "Duplicate database migration version 0001"):
+            main.validate_schema_migration_versions(migration_files)
+
+    def test_database_pool_shutdown_closes_and_resets_pool(self):
+        original_pool = main._database_pool
+        original_url = main._database_pool_url
+        fake_pool = MagicMock()
+
+        try:
+            main._database_pool = fake_pool
+            main._database_pool_url = "postgresql://test"
+
+            main.close_database_pool()
+
+            fake_pool.close.assert_called_once_with()
+            self.assertIsNone(main._database_pool)
+            self.assertIsNone(main._database_pool_url)
+        finally:
+            main._database_pool = original_pool
+            main._database_pool_url = original_url
+
+    def test_rate_limit_uses_shared_redis_counter_when_configured(self):
+        class FakeRedis:
+            def __init__(self):
+                self.values = {}
+                self.expirations = {}
+
+            def incr(self, key):
+                self.values[key] = self.values.get(key, 0) + 1
+                return self.values[key]
+
+            def expire(self, key, seconds):
+                self.expirations[key] = seconds
+                return True
+
+        redis_client = FakeRedis()
+        request = Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/api/auth/login",
+                "raw_path": b"/api/auth/login",
+                "query_string": b"",
+                "headers": [],
+                "client": ("203.0.113.10", 12345),
+                "server": ("testserver", 80),
+            }
+        )
+        with patch.object(main, "get_redis_client", return_value=redis_client):
+            responses = [main.check_rate_limit(request) for _ in range(11)]
+
+        self.assertTrue(all(response is None for response in responses[:10]))
+        self.assertEqual(responses[10].status_code, 429)
+        self.assertEqual(len(redis_client.values), 1)
+        self.assertEqual(next(iter(redis_client.expirations.values())), 120)
+
+    def test_rate_limit_falls_back_to_database_when_redis_fails(self):
+        class FailingRedis:
+            def incr(self, _key):
+                raise main.RedisError("redis unavailable")
+
+        request = Request(
+            {
+                "type": "http",
+                "method": "GET",
+                "scheme": "http",
+                "path": "/api/products",
+                "raw_path": b"/api/products",
+                "query_string": b"",
+                "headers": [],
+                "client": ("203.0.113.11", 12345),
+                "server": ("testserver", 80),
+            }
+        )
+        with patch.object(main, "get_redis_client", return_value=FailingRedis()):
+            response = main.check_rate_limit(request)
+
+        self.assertIsNone(response)
+        with main.db_connection() as connection:
+            count = connection.execute(
+                "SELECT request_count FROM rate_limits"
+            ).fetchone()["request_count"]
+        self.assertEqual(count, 1)
 
     def test_public_product_lists_are_cached_in_redis(self):
         class FakeRedis:
@@ -2333,7 +2700,7 @@ if __name__ == "__main__":
                     failed_order["provider_reference"],
                     "FAILED",
                 )
-                self.assertEqual(self.email_sender.call_count, 1)
+                self.assertEqual(self.email_sender.call_count, 2)
                 self.assertIn("hayakukamilika", self.email_sender.call_args.args[1].lower())
                 with main.db_connection() as connection:
                     connection.execute(
@@ -2362,6 +2729,32 @@ if __name__ == "__main__":
                         json=invalid_callback_payload,
                     )
                 self.assertEqual(invalid_callback.status_code, 422)
+            # Verify another seller cannot archive this seller's order.
+            archive_attacker_client = TestClient(main.app)
+            with archive_attacker_client:
+                attacker_login = archive_attacker_client.post(
+                    "/api/auth/login",
+                    json={
+                        "email": "seller2@example.com",
+                        "password": "seller2-password-long",
+                    },
+                )
+                self.assertEqual(attacker_login.status_code, 200)
+
+                denied_archive = archive_attacker_client.post(
+                    f"/api/sales/{order_id}/archive"
+                )
+                self.assertEqual(denied_archive.status_code, 404)
+
+            with main.db_connection() as connection:
+                protected_order = connection.execute(
+                    "SELECT archived_at FROM orders WHERE order_id = ?",
+                    (order_id,),
+                ).fetchone()
+
+            self.assertIsNotNone(protected_order)
+            self.assertIsNone(protected_order["archived_at"])
+
             dashboard = seller_client.get("/api/dashboard").json()
             self.assertEqual(dashboard["gross_sales"], 20000)
             self.assertEqual(dashboard["platform_fees"], 1000)
